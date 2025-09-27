@@ -5,6 +5,14 @@ import { Mic } from "../mic/Mic";
 import { useState, useRef } from "react";
 import { AgentEvents, DeepgramClient, type AgentLiveClient } from "@deepgram/sdk";
 import { voiceAgentLog } from "@/app/lib/Logger";
+import { recommendationService } from "@/app/lib/RecommendationService";
+
+// Extend window interface for recommendation injection
+declare global {
+    interface Window {
+        recommendationToInject?: string;
+    }
+}
 
 /**
  * Main voice agent interface component
@@ -26,12 +34,33 @@ export const Body = () => {
     const [client, setClient] = useState<AgentLiveClient | null>(null);
     const [transcript, setTranscript] = useState<Array<{ role: string, content: string }>>([]);
     const [isAgentSpeaking, setIsAgentSpeaking] = useState<boolean>(false);
+    
+    // Recommendation logging state
+    const [recommendationLogs, setRecommendationLogs] = useState<Array<{ 
+        timestamp: string, 
+        type: string, 
+        message: string, 
+        data?: any 
+    }>>([]);
 
     // Audio playback management refs
     const audioContextRef = useRef<AudioContext | null>(null);
     const currentAudioSourceRef = useRef<AudioBufferSourceNode | null>(null);
     const nextStartTimeRef = useRef<number>(0);
     const audioQueueRef = useRef<Uint8Array[]>([]);
+    const audioProcessingTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+
+    // Helper function to add essential logs only
+    const addEssentialLog = (type: string, message: string, data?: any) => {
+        const log = {
+            timestamp: new Date().toLocaleTimeString(),
+            type,
+            message,
+            data
+        };
+        setRecommendationLogs(prev => [...prev, log]);
+        console.log(`🔍 [${type}]:`, message, data || '');
+    };
 
     // Initialize or get audio context
     const getAudioContext = async (): Promise<AudioContext> => {
@@ -126,6 +155,13 @@ export const Body = () => {
         audioQueueRef.current = [];
         nextStartTimeRef.current = 0;
         setIsAgentSpeaking(false);
+        
+        // Clear any pending audio processing timeout
+        if (audioProcessingTimeoutRef.current) {
+            clearTimeout(audioProcessingTimeoutRef.current);
+            audioProcessingTimeoutRef.current = null;
+        }
+        
         console.log("🧹 CLEANUP: All state cleared, ready for new connection");
     }
 
@@ -140,8 +176,9 @@ export const Body = () => {
         setClient(client);
 
         voiceAgentLog.connection("Deepgram Agent client created successfully");
-        client.once(AgentEvents.Welcome, (welcomeMessage) => {
+        client.once(AgentEvents.Welcome, async (welcomeMessage) => {
             voiceAgentLog.agentEvent("Welcome - Connected to Deepgram agent", welcomeMessage);
+            
             const settings = {
                 audio: {
                     input: {
@@ -155,7 +192,7 @@ export const Body = () => {
                     }
                 },
                 agent: {
-                    greeting: "Welcome to the Next.js Voice Agent Demo. How can I assist you today?",
+                    greeting: "Hi! I'm your internet service assistant. How can I help you today?",
                     listen: {
                         provider: {
                             type: "deepgram",
@@ -176,6 +213,7 @@ export const Body = () => {
                     }
                 }
             }
+            
             voiceAgentLog.agentEvent("Applying agent configuration", settings);
             client.configure(settings)
         })
@@ -211,7 +249,16 @@ export const Body = () => {
             voiceAgentLog.audio(`Audio chunk received: ${audio.length} bytes`);
             // Add chunk to queue for sequential playback
             audioQueueRef.current.push(audio);
-            processAudioQueue();
+            
+            // Clear any existing timeout to batch process audio chunks
+            if (audioProcessingTimeoutRef.current) {
+                clearTimeout(audioProcessingTimeoutRef.current);
+            }
+            
+            // Debounce audio processing to batch chunks together
+            audioProcessingTimeoutRef.current = setTimeout(() => {
+                processAudioQueue();
+            }, 50); // 50ms debounce
         })
         client.on(AgentEvents.AgentAudioDone, () => {
             voiceAgentLog.agentEvent("AgentAudioDone - Agent finished speaking");
@@ -265,13 +312,15 @@ export const Body = () => {
 
                     // Set up completion handler for the last chunk
                     source.onended = () => {
-                        // Check if this was the last scheduled chunk
-                        if (audioContext.currentTime >= nextStartTimeRef.current - 0.1) {
-                            if (audioQueueRef.current.length === 0) {
-                                setIsAgentSpeaking(false);
-                                voiceAgentLog.audio("Agent finished speaking");
+                        // Check if this was the last scheduled chunk and add a small delay
+                        setTimeout(() => {
+                            if (audioContext.currentTime >= nextStartTimeRef.current - 0.1) {
+                                if (audioQueueRef.current.length === 0) {
+                                    setIsAgentSpeaking(false);
+                                    voiceAgentLog.audio("Agent finished speaking");
+                                }
                             }
-                        }
+                        }, 100); // 100ms delay to prevent premature completion detection
                     };
 
                     currentAudioSourceRef.current = source;
@@ -283,27 +332,117 @@ export const Body = () => {
             }
         }
         client.on(AgentEvents.ConversationText, (message) => {
-            voiceAgentLog.conversation(`${message.role.toUpperCase()}: "${message.content}"`, message);
-            setTranscript(prev => [...prev, { role: message.role, content: message.content }]);
+            let processedContent = message.content;
+            
+            // Clean the message content to remove markdown formatting for TTS
+            const cleanedContent = processedContent
+                .replace(/\*\*(.*?)\*\*/g, '$1') // Remove bold markdown
+                .replace(/\*(.*?)\*/g, '$1') // Remove italic markdown
+                .replace(/#{1,6}\s*/g, '') // Remove headers
+                .replace(/`(.*?)`/g, '$1') // Remove code formatting
+                .replace(/\[(.*?)\]\(.*?\)/g, '$1'); // Remove links, keep text
+            
+            const cleanedMessage = { ...message, content: cleanedContent };
+            
+            voiceAgentLog.conversation(`${message.role.toUpperCase()}: "${cleanedContent}"`, cleanedMessage);
+            setTranscript(prev => [...prev, { role: message.role, content: cleanedContent }]);
+            
+            // Add message to recommendation service (use original content for analysis)
+            recommendationService.addMessage(message.role, message.content);
+            
+            // Show only user messages and assistant responses
+            if (message.role === 'user') {
+                addEssentialLog("USER", `You said: "${cleanedContent}"`);
+            } else if (message.role === 'assistant') {
+                addEssentialLog("BOT", `Bot responded: "${cleanedContent}"`);
+            }
         })
 
         // === EVENT HANDLERS ===
         // Additional event handlers for comprehensive logging
         client.on(AgentEvents.UserStartedSpeaking, () => {
             voiceAgentLog.agentEvent("UserStartedSpeaking - User began speaking");
+            addEssentialLog("DEBUG", "User started speaking - triggering analysis");
+            
             // Handle user interruption: clear audio queue and stop playback
             audioQueueRef.current = [];
             nextStartTimeRef.current = 0;
             setIsAgentSpeaking(false);
             voiceAgentLog.audio("User interruption - cleared audio queue");
+            
+            // Trigger recommendation analysis (async, non-blocking)
+            console.log('🔍 RECOMMENDATION: Starting analysis from UserStartedSpeaking event');
+            recommendationService.analyzeConversation()
+                .then(result => {
+                    console.log('🔍 RECOMMENDATION: Analysis completed', result);
+                    if (result.recommendation_generated) {
+                        addEssentialLog("ANALYSIS", "Recommendation generated from conversation", {
+                            queueSize: result.queue_size,
+                            status: result.status
+                        });
+                        
+                        // Try to inject recommendation into the conversation
+                        recommendationService.injectRecommendationContext()
+                            .then(injectionResult => {
+                                if (injectionResult && injectionResult.recommendation) {
+                                    console.log('💡 RECOMMENDATION: Injecting into conversation', injectionResult.recommendation);
+                                    addEssentialLog("CONTEXT", `💡 Recommendation available: "${injectionResult.recommendation.substring(0, 100)}..."`);
+                                    
+                                    // Store the recommendation for injection via InjectAgentMessage
+                                    window.recommendationToInject = injectionResult.recommendation;
+                                    
+                                    // Try to inject immediately if agent is not speaking
+                                    if (!isAgentSpeaking) {
+                                        console.log('💡 INJECTING: Sending recommendation via InjectAgentMessage immediately', window.recommendationToInject);
+                                        try {
+                                            client.send(JSON.stringify({
+                                                type: "InjectAgentMessage",
+                                                message: window.recommendationToInject
+                                            }));
+                                            
+                                            // Clear the recommendation after injection
+                                            window.recommendationToInject = null;
+                                            addEssentialLog("CONTEXT", "✅ Recommendation injected immediately");
+                                        } catch (error) {
+                                            console.error('❌ INJECTION: Failed to send InjectAgentMessage', error);
+                                            addEssentialLog("ERROR", "Failed to inject recommendation", error.message);
+                                        }
+                                    }
+                                }
+                            })
+                            .catch(error => {
+                                console.log('💡 RECOMMENDATION: Injection failed', error);
+                            });
+                    } else if (result.status === 'debounced') {
+                        addEssentialLog("DEBUG", "Analysis skipped (debounced)");
+                    }
+                })
+                .catch(error => {
+                    console.error('❌ RECOMMENDATION: Analysis failed', error);
+                    addEssentialLog("ERROR", "Analysis failed", error.message);
+                });
         });
 
-        client.on(AgentEvents.AgentStartedSpeaking, (data) => {
+        client.on(AgentEvents.AgentStartedSpeaking, async (data) => {
             voiceAgentLog.agentEvent("AgentStartedSpeaking - Agent began response", data);
+            addEssentialLog("DEBUG", "Agent started speaking");
+            console.log('🎯 AGENT EVENT: AgentStartedSpeaking triggered', data);
         });
 
         client.on(AgentEvents.Close, (closeEvent) => {
             voiceAgentLog.connection("Agent connection closed", closeEvent);
+        });
+
+        // Handle injection refused events
+        client.on('InjectionRefused', (data) => {
+            console.log('❌ INJECTION: Agent refused injection', data);
+            addEssentialLog("ERROR", "Recommendation injection was refused - agent was busy");
+        });
+
+        // Handle successful injection completion
+        client.on('AgentAudioDone', (data) => {
+            console.log('✅ INJECTION: Agent finished speaking injected message', data);
+            addEssentialLog("CONTEXT", "✅ Recommendation injection completed");
         });
     }
 
@@ -311,7 +450,7 @@ export const Body = () => {
     return (
         <main className="dg-section dg-text-center">
             <div className="dg-hero-title">
-                Next.js Voice Agent
+                Voice agent
             </div>
 
             {error && (
@@ -400,6 +539,9 @@ export const Body = () => {
                         <div className={`dg-status ${isAgentSpeaking ? 'dg-status--primary' : 'dg-status--success'}`}>
                             {isAgentSpeaking ? '🔊 Agent is speaking...' : '✅ Ready for conversation'}
                         </div>
+                        <div className="dg-status dg-status--info" style={{ marginTop: 'var(--dg-space-2)' }}>
+                            🔍 Recommendation Service: Active
+                        </div>
                         <button className="btn btn--secondary" onClick={disconnect}>
                             🔌 Disconnect
                         </button>
@@ -437,6 +579,124 @@ export const Body = () => {
                                     </div>
                                 ))
                             )}
+                        </div>
+                    </div>
+
+                    <div className="dg-card">
+                        <h2 className="dg-section-heading">💬 Conversation Activity</h2>
+                        <div className="dg-card dg-card--compact" style={{
+                            maxHeight: '300px',
+                            overflowY: 'auto',
+                            textAlign: 'left',
+                            minHeight: '150px',
+                            backgroundColor: 'rgba(255, 255, 255, 0.05)'
+                        }}>
+                            {recommendationLogs.length === 0 ? (
+                                <div className="dg-status dg-status--info">
+                                    <em>Conversation activity will appear here...</em>
+                                </div>
+                            ) : (
+                                recommendationLogs.map((log, index) => (
+                                    <div key={index} className="dg-card dg-card--compact" style={{
+                                        marginBottom: 'var(--dg-space-2)',
+                                        padding: 'var(--dg-space-2)',
+                                        backgroundColor: log.type === 'ERROR' 
+                                            ? 'rgba(255, 0, 0, 0.1)'
+                                            : log.type === 'CONTEXT'
+                                            ? 'rgba(0, 255, 0, 0.1)'
+                                            : log.type === 'ANALYSIS'
+                                            ? 'rgba(0, 0, 255, 0.1)'
+                                            : log.type === 'USER'
+                                            ? 'rgba(19, 239, 147, 0.1)'
+                                            : log.type === 'BOT'
+                                            ? 'rgba(20, 154, 251, 0.1)'
+                                            : 'rgba(255, 255, 0, 0.1)',
+                                        borderLeft: `4px solid ${
+                                            log.type === 'ERROR' ? '#ff0000' :
+                                            log.type === 'CONTEXT' ? '#00ff00' :
+                                            log.type === 'ANALYSIS' ? '#0000ff' :
+                                            log.type === 'USER' ? '#13ef93' :
+                                            log.type === 'BOT' ? '#149afb' :
+                                            '#ffff00'
+                                        }`
+                                    }}>
+                                        <div style={{ 
+                                            display: 'flex', 
+                                            justifyContent: 'space-between', 
+                                            alignItems: 'center',
+                                            marginBottom: 'var(--dg-space-1)'
+                                        }}>
+                                            <strong style={{ 
+                                                color: log.type === 'ERROR' ? '#ff0000' :
+                                                       log.type === 'CONTEXT' ? '#00ff00' :
+                                                       log.type === 'ANALYSIS' ? '#0000ff' :
+                                                       log.type === 'USER' ? '#13ef93' :
+                                                       log.type === 'BOT' ? '#149afb' :
+                                                       '#ffff00'
+                                            }}>
+                                                {log.type === 'USER' ? '🗣️' : 
+                                                 log.type === 'BOT' ? '🤖' :
+                                                 log.type === 'CONTEXT' ? '💡' :
+                                                 log.type === 'ANALYSIS' ? '🔍' :
+                                                 log.type === 'ERROR' ? '❌' : '📝'} {log.message}
+                                            </strong>
+                                            <small style={{ color: '#666' }}>{log.timestamp}</small>
+                                        </div>
+                                        {log.data && (
+                                            <div style={{ 
+                                                fontSize: '0.9em', 
+                                                color: '#888',
+                                                marginTop: 'var(--dg-space-1)',
+                                                fontFamily: 'monospace',
+                                                backgroundColor: 'rgba(0, 0, 0, 0.1)',
+                                                padding: 'var(--dg-space-1)',
+                                                borderRadius: '4px'
+                                            }}>
+                                                {log.type === 'CONTEXT' && log.data.fullRecommendation ? (
+                                                    <div>
+                                                        <div style={{ fontWeight: 'bold', marginBottom: '4px' }}>Full Recommendation:</div>
+                                                        <div style={{ whiteSpace: 'pre-wrap', lineHeight: '1.4' }}>
+                                                            {log.data.fullRecommendation}
+                                                        </div>
+                                                        {log.data.confidence && (
+                                                            <div style={{ marginTop: '8px', fontSize: '0.8em' }}>
+                                                                Confidence: {Math.round(log.data.confidence * 100)}%
+                                                            </div>
+                                                        )}
+                                                    </div>
+                                                ) : (
+                                                    <pre style={{ margin: 0, whiteSpace: 'pre-wrap' }}>
+                                                        {JSON.stringify(log.data, null, 2)}
+                                                    </pre>
+                                                )}
+                                            </div>
+                                        )}
+                                    </div>
+                                ))
+                            )}
+                        </div>
+                        <div style={{ display: 'flex', gap: 'var(--dg-space-2)', marginTop: 'var(--dg-space-2)' }}>
+                            <button 
+                                className="btn btn--secondary btn--small" 
+                                onClick={() => setRecommendationLogs([])}
+                            >
+                                🧹 Clear Logs
+                            </button>
+                            <button 
+                                className="btn btn--primary btn--small" 
+                                onClick={async () => {
+                                    console.log('🧪 MANUAL: Testing context injection');
+                                    addEssentialLog("TEST", "Manual context injection test");
+                                    const result = await recommendationService.injectRecommendationContext();
+                                    if (result && result.system_message) {
+                                        addEssentialLog("CONTEXT", `💡 Manual injection: "${result.recommendation?.substring(0, 100)}..."`);
+                                    } else {
+                                        addEssentialLog("TEST", "No recommendations available for manual injection");
+                                    }
+                                }}
+                            >
+                                🧪 Test Injection
+                            </button>
                         </div>
                     </div>
                 </>

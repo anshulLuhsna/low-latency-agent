@@ -17,9 +17,78 @@ export const Mic = ({ state, client, onError }: MicProps) => {
   const processorRef = useRef<ScriptProcessorNode | null>(null);
   const sourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const isRecordingRef = useRef(false);
+  
+  // Audio batching for better performance
+  const audioBufferRef = useRef<Int16Array[]>([]);
+  const batchTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+        const BATCH_SIZE = 32768; // 32KB batches (balanced)
+        const BATCH_DELAY = 1000; // 1000ms max delay (1 second for reasonable buffering)
+        const MIN_BATCH_SIZE = 16384; // 16KB minimum batch size (smaller)
 
   // Firefox detection
   const isFirefox = typeof window !== 'undefined' && navigator.userAgent.includes('Firefox');
+
+  // Function to batch and send audio data
+  const batchAndSendAudio = (audioData: Int16Array) => {
+    if (!client) return;
+
+    // Add to buffer
+    audioBufferRef.current.push(audioData);
+
+    // Clear existing timeout
+    if (batchTimeoutRef.current) {
+      clearTimeout(batchTimeoutRef.current);
+    }
+
+    // Check if we have enough data to send immediately
+    const totalSamples = audioBufferRef.current.reduce((sum, arr) => sum + arr.length, 0);
+    
+    if (totalSamples >= BATCH_SIZE) {
+      // Send immediately if we have enough data
+      sendBatchedAudio();
+        } else if (totalSamples >= MIN_BATCH_SIZE && audioBufferRef.current.length >= 20) {
+          // Send if we have minimum batch size AND at least 20 chunks (reasonable buffering)
+          sendBatchedAudio();
+    } else {
+      // Set timeout to send after delay
+      batchTimeoutRef.current = setTimeout(() => {
+        sendBatchedAudio();
+      }, BATCH_DELAY);
+    }
+  };
+
+  // Function to send batched audio data
+  const sendBatchedAudio = () => {
+    if (!client || audioBufferRef.current.length === 0) return;
+
+    // Combine all buffered audio data
+    const totalSamples = audioBufferRef.current.reduce((sum, arr) => sum + arr.length, 0);
+    const combinedAudio = new Int16Array(totalSamples);
+    
+    let offset = 0;
+    for (const audioData of audioBufferRef.current) {
+      combinedAudio.set(audioData, offset);
+      offset += audioData.length;
+    }
+
+    // Convert to buffer and send
+    const audioBuffer = combinedAudio.buffer;
+    
+    try {
+      client.send(audioBuffer);
+      voiceAgentLog.microphone(`Sent batched audio: ${audioBuffer.byteLength} bytes (${audioBufferRef.current.length} chunks)`);
+    } catch (error) {
+      voiceAgentLog.error(`Error sending batched audio: ${error}`);
+      onError?.(`Error sending audio: ${error}`);
+    }
+
+    // Clear buffer and timeout
+    audioBufferRef.current = [];
+    if (batchTimeoutRef.current) {
+      clearTimeout(batchTimeoutRef.current);
+      batchTimeoutRef.current = null;
+    }
+  };
 
   // === RECORDING CONTROL ===
   const startRecording = useCallback(async () => {
@@ -81,8 +150,9 @@ export const Mic = ({ state, client, onError }: MicProps) => {
       const source = audioContext.createMediaStreamSource(stream);
       sourceRef.current = source;
 
-      // Use 2048 buffer size for lower latency
-      const processor = audioContext.createScriptProcessor(2048, 1, 1);
+        // Use 16384 buffer size (maximum allowed) with ULTRA aggressive batching for maximum performance
+        const processor = audioContext.createScriptProcessor(16384, 1, 1);
+      
       processorRef.current = processor;
 
       processor.onaudioprocess = (audioProcessingEvent) => {
@@ -115,14 +185,8 @@ export const Mic = ({ state, client, onError }: MicProps) => {
           pcmData[i] = Math.round(sample * 0x7FFF);
         }
 
-        const audioBuffer = pcmData.buffer;
-
-        try {
-          client.send(audioBuffer);
-        } catch (error) {
-          voiceAgentLog.error(`Error sending audio to agent: ${error}`);
-          onError?.(`Error sending audio: ${error}`);
-        }
+        // Use batching system instead of sending immediately
+        batchAndSendAudio(pcmData);
       };
 
       source.connect(processor);
@@ -137,10 +201,22 @@ export const Mic = ({ state, client, onError }: MicProps) => {
       voiceAgentLog.error(`Error starting microphone: ${error}`);
       onError?.(`Microphone access error: ${error}`);
     }
-  }, [client, onError]);
+  }, [client, onError, isFirefox]);
 
   const stopRecording = useCallback(() => {
     voiceAgentLog.microphone("Stopping microphone streaming...");
+    
+    // Send any remaining batched audio
+    if (audioBufferRef.current.length > 0) {
+      sendBatchedAudio();
+    }
+    
+    // Clear batching timeout
+    if (batchTimeoutRef.current) {
+      clearTimeout(batchTimeoutRef.current);
+      batchTimeoutRef.current = null;
+    }
+    
     if (processorRef.current) {
       processorRef.current.disconnect();
       processorRef.current = null;
@@ -160,6 +236,9 @@ export const Mic = ({ state, client, onError }: MicProps) => {
       streamRef.current.getTracks().forEach(track => track.stop());
       streamRef.current = null;
     }
+
+    // Clear audio buffer
+    audioBufferRef.current = [];
 
     isRecordingRef.current = false;
     setIsRecording(false);
